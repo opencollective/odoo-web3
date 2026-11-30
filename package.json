@@ -8,10 +8,10 @@
     "test:employees": "bun test --env-file=.env.test tests/get-employees.test.ts"
   },
   "dependencies": {
-    "@safe-global/api-kit": "4.2.0",
-    "@safe-global/protocol-kit": "6.1.1",
+    "@safe-global/api-kit": "5.0.4",
+    "@safe-global/protocol-kit": "8.0.11",
     "@safe-global/safe-core-sdk-types": "^1.1.1",
-    "@safe-global/types-kit": "^3.0.0",
+    "@safe-global/types-kit": "^4.0.1",
     "@swc/core": "^1.15.21",
     "viem": "^2.38.3"
   },
