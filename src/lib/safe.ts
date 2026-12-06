@@ -1,4 +1,4 @@
-// Safe Protocol Kit v6
+// Safe Protocol Kit v8 (v7+ is needed for Safe 1.5.0 contracts)
 // Documentation: https://docs.safe.global/sdk/protocol-kit/guides/signatures/messages
 import Safe from "@safe-global/protocol-kit";
 import { SigningMethod } from "@safe-global/types-kit";
