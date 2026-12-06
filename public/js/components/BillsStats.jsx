@@ -2,7 +2,7 @@ import { isInvoicePaid } from "../utils/storage.js";
 import { getStorageKey, ENV } from "../config.js";
 import {
   setSelectedMoneriumAccount,
-  getSelectedMoneriumAccount,
+  connectServerManagedMonerium,
 } from "../utils/storage.js";
 import { JournalLink } from "./JournalLink.jsx";
 
@@ -188,36 +188,9 @@ export function BillsStats({
         return;
       }
 
-      const response = await fetch("/api/monerium/authenticate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Authentication failed");
-      }
-
-      const token = data.access_token;
-      if (!token) throw new Error("No access token received");
-
-      const expiresAt = data.expires_in
-        ? Date.now() + data.expires_in * 1000
-        : null;
       const environment =
         ENV.environment === "production" ? "production" : "sandbox";
-      const savedAccount = getSelectedMoneriumAccount();
-
-      const newConnection = {
-        accessToken: token,
-        environment,
-        accountAddress: savedAccount,
-        expiresAt,
-      };
-
-      localStorage.setItem(
-        getStorageKey("monerium_connection"),
-        JSON.stringify(newConnection)
-      );
+      await connectServerManagedMonerium(environment);
       window.dispatchEvent(new Event("monerium-connection-updated"));
     } catch (err) {
       console.error("Reconnect failed:", err);

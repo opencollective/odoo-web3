@@ -144,6 +144,40 @@ API endpoints:
 
 When locked, signing endpoints return HTTP 423.
 
+The key locks itself again `KEY_AUTO_LOCK_MINUTES` (default 15) after the passphrase was entered. After 5 wrong passphrases in a row, further attempts are refused for a growing delay (1 to 15 minutes).
+
+### Payment safeguards
+
+The browser cannot choose what gets paid. `POST /api/monerium/order` (and `POST /api/monerium/safe-message`, which signs with the server key) take a **reference to an Odoo record** and nothing else that matters:
+
+```json
+{
+  "payable": { "type": "invoice", "id": 123 },
+  "accountAddress": "0x..."
+}
+```
+
+The server then, on every request:
+
+1. **Reads the bill from Odoo with the server's own account** (`ODOO_URL`, `ODOO_DATABASE`, `ODOO_USERNAME`, `ODOO_PASSWORD`; never a URL or login sent by the browser) and takes the amount, IBAN and recipient from it.
+2. **Pays approved records only.** A vendor bill must be posted, unpaid or partially paid, in EUR, with a valid IBAN on the bill; the amount is the open balance. An employee expense must be approved, paid by the employee, with a bank account on the employee. Anything else is refused: drafts, paid bills, customer invoices, contacts, refunds, free-form or CSV payments.
+3. **Records who asked, as far as it can tell.** The app has no login of its own, so the audit log carries the user name the proxy authenticated (basic-auth user, `X-Forwarded-User` or `Remote-User`) plus the IP address. With one shared proxy password, that name is the same for everyone.
+4. **Refuses a second payment of the same bill** for `PAYMENT_REPEAT_BLOCK_DAYS` (default 30) unless Monerium rejected the first order. Odoo only shows a bill as paid once the bank line is reconciled.
+5. **Enforces a spending cap**: `PAYMENT_DAILY_LIMIT_EUR` (default 5000) per rolling 24 hours.
+6. **Asks for the passphrase again** with any single payment above `PAYMENT_PASSPHRASE_THRESHOLD_EUR` (default 1000) signed by the server key.
+7. **Writes an audit line** for every attempt, placed order and refusal to `$DATA_DIR/payments.jsonl` and to stdout (`[payment-audit] {...}`): who (proxy user), which bill, amount, IBAN, account, IP address, `X-Forwarded-For`, Monerium order id. If the line cannot be written, the payment is not made.
+
+`DATA_DIR` (default `data/`) must be on a persistent volume: the cap and the double-payment check are computed from that file.
+
+Other measures:
+
+- The Monerium access token is obtained and used on the server only; no endpoint returns it (`/api/monerium/authenticate` is gone). The Monerium environment is fixed by `ENV`, not chosen per request.
+- The server key only ever signs `Send EUR <amount due> to <IBAN in Odoo> at <time>` for a bill it has just verified.
+- No cross-origin access: the API sends no CORS grant and refuses state-changing requests whose `Origin` is another site (`ALLOWED_ORIGINS` adds exceptions).
+- Every API call is logged (`[access] time ip fwd=<X-Forwarded-For> method path status`), without the query string.
+
+These checks limit what a person with access to the app can do. They do not replace putting the app behind authentication, and they are strongest combined with a Safe that requires 2 or more owner signatures: the server key then only proposes payments.
+
 ### Odoo credentials in localStorage
 
 Odoo credentials entered via the Settings page are stored in the browser's `localStorage`. This means:

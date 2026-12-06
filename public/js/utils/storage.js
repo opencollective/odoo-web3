@@ -74,6 +74,35 @@ export const loadMoneriumConnectionState = () => {
   return null;
 };
 
+// When the server has its own Monerium credentials, the Monerium token never
+// leaves the server. The browser only remembers that the server is connected;
+// this placeholder keeps `connection.accessToken` truthy for the UI.
+export const SERVER_MANAGED_TOKEN = "server-managed";
+
+/**
+ * Mark Monerium as connected through the server's own credentials.
+ * Checks that the server can actually reach Monerium first.
+ */
+export const connectServerManagedMonerium = async (environment) => {
+  const response = await fetch("/api/monerium/addresses");
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || "The server could not connect to Monerium");
+  }
+  const connection = {
+    accessToken: SERVER_MANAGED_TOKEN,
+    serverManaged: true,
+    environment,
+    accountAddress: getSelectedMoneriumAccount(),
+    expiresAt: null,
+  };
+  localStorage.setItem(
+    getStorageKey("monerium_connection"),
+    JSON.stringify(connection)
+  );
+  return connection;
+};
+
 // Open Collective API key helpers
 export const getOpenCollectiveApiKey = () => {
   try {

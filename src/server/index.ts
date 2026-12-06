@@ -12,14 +12,12 @@ import { handleExpensesRequest as handleOdooExpensesRequest } from "./api/odoo/e
 import { handleOdooAttachmentRequest } from "./api/odoo/attachment.ts";
 import { handleMoneriumTokenExchange } from "./api/monerium/token.ts";
 import { handleMoneriumConfigRequest } from "./api/monerium/config.ts";
-import { handleMoneriumClientCredentialsAuth } from "./api/monerium/authenticate.ts";
 import { handleMoneriumAddressesRequest } from "./api/monerium/addresses.ts";
 import { handleMoneriumOrderPlacement } from "./api/monerium/order.ts";
 import { handleMoneriumOrdersRequest } from "./api/monerium/orders.ts";
 import { handleMoneriumSignerAddressRequest } from "./api/monerium/signer-address.ts";
 import { handleSafeMessagePropose, handleSafeMessageStatus } from "./api/monerium/safe-message.ts";
 import { handleMoneriumCheckAddress } from "./api/monerium/check-address.ts";
-import { handleBatchOrder } from "./api/monerium/batch-order.ts";
 import { handleTransfersRequest } from "./api/monerium/transfers.ts";
 import { handleMoneriumTransactionsRequest } from "./api/monerium/transactions.ts";
 import { handleExpensesRequest } from "./api/opencollective/expenses.ts";
@@ -30,17 +28,42 @@ import { handleCollectivesRequest } from "./api/opencollective/collectives.ts";
 import { handleHostExpensesRequest } from "./api/opencollective/host-expenses.ts";
 import { handleUnlockRequest, handleUnlockStatusRequest, handleLockRequest, handleVerifyPassphraseRequest } from "./api/unlock.ts";
 import { needsUnlock } from "../lib/keystore.ts";
+import { getPaymentLimits } from "../lib/payment-policy.ts";
 import { transform } from "@swc/core";
+import { corsHeaders } from "./api/shared.ts";
+import { proxyUser, type RequestContext } from "./api/monerium/payable.ts";
 
 const PORT = parseInt(process.env.PORT || "8000", 10);
 const ENV = process.env.ENV === "production" ? "production" : "sandbox";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-  "Content-Type": "application/json",
-};
+
+/**
+ * The app is only ever used from its own pages. Refuse state-changing API calls
+ * that a browser sends on behalf of another site (CSRF): such requests carry an
+ * Origin header naming that other site. Non-browser clients send no Origin.
+ * Extra trusted origins can be listed in ALLOWED_ORIGINS (comma-separated).
+ */
+function isCrossSiteRequest(req: Request): boolean {
+  if (req.method === "GET" || req.method === "HEAD") return false;
+  const origin = req.headers.get("origin");
+  if (!origin) return false;
+  const allowed = (process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+  if (allowed.includes(origin)) return false;
+  try {
+    const originHost = new URL(origin).host;
+    const hosts = [
+      req.headers.get("x-forwarded-host"),
+      req.headers.get("host"),
+      new URL(req.url).host,
+    ];
+    return !hosts.some((host) => host && host === originHost);
+  } catch {
+    return true;
+  }
+}
 
 const addPublicEnvironmentVariables = (html: string) => {
   const PUBLIC_ENV_VARIABLES = ["ENV"];
@@ -50,12 +73,22 @@ const addPublicEnvironmentVariables = (html: string) => {
   }, html);
 };
 
-async function handleRequest(req: Request): Promise<Response> {
+async function handleRequest(
+  req: Request,
+  ctx: RequestContext
+): Promise<Response> {
   const url = new URL(req.url);
 
-  // Handle CORS preflight
+  // No cross-origin access is offered, so preflights get no CORS grant.
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: corsHeaders });
+    return new Response(null, { status: 204 });
+  }
+
+  if (url.pathname.startsWith("/api/") && isCrossSiteRequest(req)) {
+    return new Response(
+      JSON.stringify({ error: "Cross-site requests are not allowed" }),
+      { status: 403, headers: corsHeaders }
+    );
   }
 
   // Keystore unlock/lock endpoints
@@ -134,16 +167,12 @@ async function handleRequest(req: Request): Promise<Response> {
     return handleMoneriumConfigRequest();
   }
 
-  if (url.pathname === "/api/monerium/authenticate") {
-    return handleMoneriumClientCredentialsAuth(req);
-  }
-
   if (url.pathname === "/api/monerium/addresses") {
     return handleMoneriumAddressesRequest(req);
   }
 
   if (url.pathname === "/api/monerium/order") {
-    return handleMoneriumOrderPlacement(req);
+    return handleMoneriumOrderPlacement(req, ctx);
   }
 
   if (url.pathname === "/api/monerium/orders") {
@@ -158,13 +187,9 @@ async function handleRequest(req: Request): Promise<Response> {
     return handleMoneriumSignerAddressRequest();
   }
 
-  if (url.pathname === "/api/monerium/batch-order") {
-    return handleBatchOrder(req);
-  }
-
   // Safe multisig message: propose to the Safe Tx Service / poll for signatures
   if (url.pathname === "/api/monerium/safe-message") {
-    return handleSafeMessagePropose(req);
+    return handleSafeMessagePropose(req, ctx);
   }
 
   if (url.pathname === "/api/monerium/safe-message/status") {
@@ -333,6 +358,14 @@ const warnings: string[] = [];
 if (!process.env.MONERIUM_CLIENT_ID || !process.env.MONERIUM_CLIENT_SECRET) {
   warnings.push("MONERIUM_CLIENT_ID / MONERIUM_CLIENT_SECRET not set — Monerium features will be unavailable");
 }
+if (
+  !process.env.ODOO_URL ||
+  !process.env.ODOO_DATABASE ||
+  !process.env.ODOO_USERNAME ||
+  !process.env.ODOO_PASSWORD
+) {
+  warnings.push("ODOO_URL / ODOO_DATABASE / ODOO_USERNAME / ODOO_PASSWORD not all set — payments are disabled (bills cannot be verified)");
+}
 if (!process.env.PRIVATE_KEY_ENCRYPTED) {
   warnings.push("PRIVATE_KEY_ENCRYPTED not set — server-side signing unavailable, use WalletConnect instead");
 }
@@ -370,14 +403,13 @@ console.log(
 console.log(
   `   - /api/monerium/token - Exchange Monerium OAuth code for token`
 );
-console.log(
-  `   - /api/monerium/authenticate - Direct authentication using client credentials (if MONERIUM_CLIENT_SECRET is set)`
-);
 console.log(`   - /api/monerium/config - Monerium client configuration`);
 console.log(
   `   - /api/monerium/accounts - List Monerium accounts (GET with client secret, or POST with accessToken)`
 );
-console.log(`   - /api/monerium/order - Place a Monerium payment order`);
+console.log(
+  `   - /api/monerium/order - Pay an approved Odoo bill or expense (amount and IBAN read from Odoo)`
+);
 console.log(`📄 Frontend routes:`);
 console.log(`   - / - Homepage`);
 console.log(`   - /bills - Odoo invoices list`);
@@ -396,4 +428,51 @@ console.log(`   - /api/opencollective/mark-paid - Mark an expense as paid`);
 console.log(`   - /api/opencollective/test - Test API key connection`);
 console.log(`   - /api/opencollective/host-expenses - Fetch expenses across all hosted collectives`);
 
-Bun.serve({ port: PORT, fetch: handleRequest });
+{
+  const limits = getPaymentLimits();
+  console.log(
+    `🛡️  Payment limits: daily cap ${
+      limits.dailyLimitEur > 0 ? `€${limits.dailyLimitEur}` : "off"
+    }, passphrase required above ${
+      limits.passphraseThresholdEur > 0
+        ? `€${limits.passphraseThresholdEur}`
+        : "never"
+    }, audit log in ${process.env.DATA_DIR || "data"}/payments.jsonl`
+  );
+}
+
+Bun.serve({
+  port: PORT,
+  async fetch(req, server) {
+    const started = Date.now();
+    const ctx: RequestContext = {
+      ip: server.requestIP(req)?.address,
+      forwardedFor: req.headers.get("x-forwarded-for") || undefined,
+      userAgent: req.headers.get("user-agent") || undefined,
+      user: proxyUser(req.headers),
+    };
+
+    let response: Response;
+    try {
+      response = await handleRequest(req, ctx);
+    } catch (error) {
+      console.error("Unhandled request error:", error);
+      response = new Response(
+        JSON.stringify({ error: "Internal server error" }),
+        { status: 500, headers: corsHeaders }
+      );
+    }
+
+    // One line per API call, so there is a record of who called what. The query
+    // string is left out on purpose: it can carry Odoo credentials.
+    const { pathname } = new URL(req.url);
+    if (pathname.startsWith("/api/")) {
+      console.log(
+        `[access] ${new Date().toISOString()} ${ctx.ip || "-"} fwd=${
+          ctx.forwardedFor || "-"
+        } user=${ctx.user || "-"} ${req.method} ${pathname} ${response.status} ${Date.now() - started}ms`
+      );
+    }
+    return response;
+  },
+});

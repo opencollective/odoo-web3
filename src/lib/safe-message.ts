@@ -79,6 +79,14 @@ async function signAsEoaIfApplicable(
   };
 }
 
+/** Read-only Protocol Kit: can inspect the Safe but cannot sign. */
+async function initReadOnlyProtocolKit(safeAddress: string, chain: SafeChain) {
+  return (Safe as any).init({
+    provider: getRpcUrl(chain),
+    safeAddress,
+  });
+}
+
 async function initProtocolKit(safeAddress: string, chain: SafeChain) {
   const privateKey = await getPrivateKey();
   if (!privateKey) {
@@ -191,35 +199,22 @@ export async function proposeSafeMessage(
 /**
  * Poll the Safe Transaction Service for the current signature count of a
  * previously proposed message.
+ *
+ * Strictly read-only: it never touches the signing key, so it works while the
+ * keystore is locked (owners may take longer to co-sign than the auto-lock
+ * delay) and cannot be used to obtain a signature.
  */
 export async function getSafeMessageStatus(
   message: string,
   safeAddress: string,
   chain: SafeChain
 ): Promise<SafeMessageStatus> {
-  const eoa = await signAsEoaIfApplicable(message, safeAddress, chain);
-  if (eoa) return eoa;
-
-  const protocolKit = await initProtocolKit(safeAddress, chain);
+  const protocolKit = await initReadOnlyProtocolKit(safeAddress, chain);
   const threshold: number = await protocolKit.getThreshold();
   const safeUrl = getSafeMessagesUrl(safeAddress, chain);
   const safeMessageHash = await safeMessageHashFor(protocolKit, message);
 
-  if (threshold <= 1) {
-    const preparedSignature = await signMessage(message, safeAddress, chain);
-    return {
-      safeMessageHash,
-      message,
-      confirmationsRequired: 1,
-      confirmations: 1,
-      isReady: true,
-      preparedSignature,
-      safeUrl,
-    };
-  }
-
-  const apiKit = getApiKit(chain);
-  const safeMessage = await tryGetMessage(apiKit, safeMessageHash);
+  const safeMessage = await tryGetMessage(getApiKit(chain), safeMessageHash);
   if (!safeMessage) {
     return {
       safeMessageHash,

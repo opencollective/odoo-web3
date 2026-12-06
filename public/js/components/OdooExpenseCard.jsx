@@ -198,6 +198,7 @@ export function OdooExpenseCard({
 
       const paymentData = {
         id: `odoo-expense-${expense.id}`,
+        payable: { type: "expense", id: expense.id },
         bank_account_number: expense.bank_account_number,
         amount_total: expense.total_amount || 0,
         partner_name: expense.employee_name || "Unknown",

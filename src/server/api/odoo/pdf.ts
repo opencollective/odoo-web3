@@ -62,9 +62,6 @@ export async function handlePdfProxyRequest(req: Request): Promise<Response> {
       status: 200,
       headers: {
         "Content-Type": "application/pdf",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
       },
     });
   } catch (error) {

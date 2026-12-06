@@ -5,7 +5,8 @@
  * The admin submits the passphrase once (via /api/unlock or onboarding).
  * The passphrase is kept in memory — the private key is decrypted on demand
  * for each signing operation and immediately discarded.
- * On process restart or explicit lock, the passphrase is wiped.
+ * The passphrase is wiped on process restart, on explicit lock, and
+ * automatically KEY_AUTO_LOCK_MINUTES (default 15) after the last unlock.
  *
  * Encryption: AES-256-GCM with a key derived from a passphrase via PBKDF2 (100k iterations).
  * Format: base64(salt):base64(iv):base64(ciphertext):base64(authTag)
@@ -19,6 +20,76 @@ const IV_BYTES = 12;
 
 // Only the passphrase lives in memory — the private key is decrypted on demand
 let storedPassphrase: string | null = null;
+let unlockedAt = 0;
+
+/** Minutes the key stays unlocked after the passphrase was entered. 0 = no auto-lock. */
+function autoLockMs(): number {
+  const raw = process.env.KEY_AUTO_LOCK_MINUTES;
+  const minutes = raw == null || raw.trim() === "" ? 15 : Number(raw);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 0;
+}
+
+/** Wipe the passphrase if the auto-lock delay has elapsed. */
+function expireIfDue(): void {
+  const ttl = autoLockMs();
+  if (storedPassphrase !== null && ttl > 0 && Date.now() - unlockedAt >= ttl) {
+    storedPassphrase = null;
+    console.log("[keystore] Auto-locked after inactivity window");
+  }
+}
+
+/** When the key will lock itself again (epoch ms), or null if locked / no auto-lock. */
+export function getAutoLockAt(): number | null {
+  expireIfDue();
+  const ttl = autoLockMs();
+  return storedPassphrase !== null && ttl > 0 ? unlockedAt + ttl : null;
+}
+
+// --- Passphrase attempt limiting -------------------------------------------
+// PBKDF2 slows guessing down but does not stop it. After a few consecutive
+// wrong passphrases, further attempts are refused for a growing delay.
+const FREE_ATTEMPTS = 5;
+const BASE_LOCKOUT_MS = 60_000;
+const MAX_LOCKOUT_MS = 15 * 60_000;
+let failedAttempts = 0;
+let lockedOutUntil = 0;
+
+export class TooManyAttemptsError extends Error {
+  retryAfterSeconds: number;
+  constructor(retryAfterSeconds: number) {
+    super(
+      `Too many wrong passphrases. Try again in ${retryAfterSeconds} seconds.`
+    );
+    this.name = "TooManyAttemptsError";
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+function assertAttemptAllowed(): void {
+  const remaining = lockedOutUntil - Date.now();
+  if (remaining > 0) {
+    throw new TooManyAttemptsError(Math.ceil(remaining / 1000));
+  }
+}
+
+function recordAttempt(success: boolean): void {
+  if (success) {
+    failedAttempts = 0;
+    lockedOutUntil = 0;
+    return;
+  }
+  failedAttempts++;
+  if (failedAttempts >= FREE_ATTEMPTS) {
+    const delay = Math.min(
+      BASE_LOCKOUT_MS * 2 ** (failedAttempts - FREE_ATTEMPTS),
+      MAX_LOCKOUT_MS
+    );
+    lockedOutUntil = Date.now() + delay;
+    console.warn(
+      `[keystore] ${failedAttempts} consecutive wrong passphrases — attempts blocked for ${delay / 1000}s`
+    );
+  }
+}
 
 // The signer's *public* address is not a secret, so we cache it once derived.
 // This lets us display "who signs" even while the keystore is locked (e.g. after
@@ -62,6 +133,7 @@ export async function getSignerAddress(): Promise<string | null> {
  * Returns null if locked (no passphrase stored).
  */
 export async function getPrivateKey(): Promise<string | null> {
+  expireIfDue();
   if (!storedPassphrase) {
     console.log("[keystore] getPrivateKey: no passphrase stored");
     return null;
@@ -81,11 +153,13 @@ export async function getPrivateKey(): Promise<string | null> {
 
 /** Whether the keystore has a passphrase and can decrypt on demand. */
 export function isUnlocked(): boolean {
+  expireIfDue();
   return storedPassphrase !== null;
 }
 
 /** Whether an encrypted key is configured (and thus unlock is required). */
 export function needsUnlock(): boolean {
+  expireIfDue();
   return !!process.env.PRIVATE_KEY_ENCRYPTED && storedPassphrase === null;
 }
 
@@ -95,28 +169,40 @@ export function lock(): void {
 }
 
 /**
- * Verify the passphrase can decrypt PRIVATE_KEY_ENCRYPTED, then store it in memory.
- * Returns true on success.
+ * Check a passphrase against PRIVATE_KEY_ENCRYPTED without changing the lock
+ * state. Used to re-confirm large payments.
+ * Throws TooManyAttemptsError while attempts are blocked.
  */
-export async function unlock(passphrase: string): Promise<boolean> {
+export async function verifyPassphrase(passphrase: string): Promise<boolean> {
   const encrypted = process.env.PRIVATE_KEY_ENCRYPTED;
   if (!encrypted) {
     throw new Error("No PRIVATE_KEY_ENCRYPTED env var configured");
   }
+  assertAttemptAllowed();
 
+  let valid = false;
   try {
     const decrypted = await decrypt(encrypted, passphrase);
     // Validate: should look like a hex private key (with or without 0x)
     const cleaned = decrypted.startsWith("0x") ? decrypted.slice(2) : decrypted;
-    if (!/^[a-fA-F0-9]{64}$/.test(cleaned)) {
-      throw new Error("Decrypted value is not a valid private key");
-    }
-    storedPassphrase = passphrase;
-    console.log("[keystore] Passphrase stored successfully");
-    return true;
+    valid = /^[a-fA-F0-9]{64}$/.test(cleaned);
   } catch {
-    return false;
+    valid = false;
   }
+  recordAttempt(valid);
+  return valid;
+}
+
+/**
+ * Verify the passphrase can decrypt PRIVATE_KEY_ENCRYPTED, then store it in memory.
+ * Returns true on success. Throws TooManyAttemptsError while attempts are blocked.
+ */
+export async function unlock(passphrase: string): Promise<boolean> {
+  if (!(await verifyPassphrase(passphrase))) return false;
+  storedPassphrase = passphrase;
+  unlockedAt = Date.now();
+  console.log("[keystore] Unlocked");
+  return true;
 }
 
 // --- Crypto helpers (AES-256-GCM + PBKDF2) ---

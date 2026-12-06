@@ -1,6 +1,5 @@
+// The app is served from the same origin as its API, so no cross-origin access
+// is granted (no Access-Control-Allow-Origin). The name is historical.
 export const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
   "Content-Type": "application/json",
 };

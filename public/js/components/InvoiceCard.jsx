@@ -376,9 +376,8 @@ export function InvoiceCard({
 
       {showPayModal && (
         <PayModal
-          invoice={invoice}
+          invoice={{ ...invoice, payable: { type: "invoice", id: invoice.id } }}
           initialMemo={getDefaultMemo()}
-          employees={employees}
           availableAccounts={availableAccounts}
           wallet={wallet}
           odooInvoiceUrl={odooInvoiceUrl}

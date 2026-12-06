@@ -1,7 +1,11 @@
 import { getStorageKey } from "../config.js";
 import { updateBatchItem } from "../utils/batch.js";
 import { markInvoiceAsPaid } from "../utils/storage.js";
-import { KeyLockedError } from "./monerium.js";
+import {
+  KeyLockedError,
+  recentPassphrase,
+  requirePayable,
+} from "./monerium.js";
 
 // Engine that drives a queued payment through: sign → (collect signatures) → submit.
 //
@@ -27,28 +31,18 @@ const getConnection = () => {
   return connection;
 };
 
-const recipientFields = (item) => {
-  if (item.recipientType === "individual" || item.recipientType === "employee") {
-    const parts = (item.name || "").trim().split(/\s+/);
-    return {
-      firstName: parts[0] || "",
-      lastName: parts.slice(1).join(" "),
-      companyName: "",
-    };
-  }
-  return { companyName: item.name || "Unknown", firstName: "", lastName: "" };
-};
-
 const proposeSignature = async (item) => {
   const resp = await fetch("/api/monerium/safe-message", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
+      payable: requirePayable(item),
+      // What the user queued; the server refuses if Odoo says otherwise.
       amount: item.amount,
       iban: item.iban,
       accountAddress: item.accountAddress,
-      environment: item.environment,
       message: item.message || undefined, // reuse frozen message on retry
+      passphrase: recentPassphrase(),
     }),
   });
   if (resp.status === 423) throw new KeyLockedError();
@@ -64,7 +58,6 @@ const pollStatus = async (item, message) => {
     body: JSON.stringify({
       message,
       accountAddress: item.accountAddress,
-      environment: item.environment,
     }),
   });
   const data = await resp.json();
@@ -73,20 +66,17 @@ const pollStatus = async (item, message) => {
 };
 
 const submitOrder = async (item, connection, preparedSignature, message) => {
-  const { companyName, firstName, lastName } = recipientFields(item);
   const resp = await fetch("/api/monerium/order", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
+      payable: requirePayable(item),
       amount: item.amount,
       iban: item.iban,
       memo: item.memo,
-      environment: item.environment,
-      accessToken: connection.accessToken,
       accountAddress: item.accountAddress,
-      companyName,
-      firstName,
-      lastName,
+      // Only used when the server has no Monerium credentials of its own.
+      accessToken: connection.serverManaged ? undefined : connection.accessToken,
       signature: preparedSignature,
       message, // must match the signed message exactly
     }),

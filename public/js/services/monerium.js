@@ -10,6 +10,21 @@ export class KeyLockedError extends Error {
   }
 }
 
+// Payments above the server's threshold need the passphrase sent with the
+// payment itself. The passphrase the user just typed is kept in memory only
+// (never stored) for a couple of minutes, so the retry that follows an unlock
+// prompt can include it.
+const PASSPHRASE_MEMORY_MS = 2 * 60 * 1000;
+let rememberedPassphrase = null;
+
+export const recentPassphrase = () => {
+  if (rememberedPassphrase && Date.now() < rememberedPassphrase.until) {
+    return rememberedPassphrase.value;
+  }
+  rememberedPassphrase = null;
+  return undefined;
+};
+
 export const unlockServer = async (passphrase) => {
   const resp = await fetch("/api/unlock", {
     method: "POST",
@@ -20,6 +35,29 @@ export const unlockServer = async (passphrase) => {
     const data = await resp.json();
     throw new Error(data.error || "Wrong passphrase");
   }
+  rememberedPassphrase = {
+    value: passphrase,
+    until: Date.now() + PASSPHRASE_MEMORY_MS,
+  };
+};
+
+/**
+ * What the server is asked to pay: a reference to an Odoo record. The server
+ * reads the amount, IBAN and recipient from Odoo itself and only pays bills
+ * and expenses that are approved there.
+ */
+export const requirePayable = (invoice) => {
+  const payable = invoice?.payable;
+  if (
+    !payable ||
+    (payable.type !== "invoice" && payable.type !== "expense") ||
+    !Number.isInteger(payable.id)
+  ) {
+    throw new Error(
+      "Only bills and expenses approved in Odoo can be paid. Record this payment in Odoo first."
+    );
+  }
+  return payable;
 };
 
 export const handlePay = async (
@@ -30,6 +68,8 @@ export const handlePay = async (
   recipientInfo = null, // { type: 'partner' | 'employee', name: string }
   force = false
 ) => {
+  const payable = requirePayable(invoice);
+
   if (!invoice?.bank_account_number) {
     throw new Error("This invoice does not have a bank account number.");
   }
@@ -146,42 +186,17 @@ export const handlePay = async (
     }
   }
 
-  // Determine recipient details based on payment type
-  let companyName = "";
-  let firstName = "";
-  let lastName = "";
-
-  if (recipientInfo && recipientInfo.type === "company") {
-    // Company / organisation payment
-    companyName = recipientInfo.name || invoice.partner_name || "Unknown";
-    console.log(`🏢 Paying company: ${companyName}`);
-  } else if (recipientInfo && (recipientInfo.type === "individual" || recipientInfo.type === "employee")) {
-    // Individual / employee payment – split the account holder name
-    const nameParts = (recipientInfo.name || "").trim().split(/\s+/);
-    if (nameParts.length === 1) {
-      firstName = nameParts[0];
-      lastName = "";
-    } else if (nameParts.length >= 2) {
-      firstName = nameParts[0];
-      lastName = nameParts.slice(1).join(" ");
-    }
-    console.log(`👤 Paying individual: ${firstName} ${lastName}`);
-  } else {
-    // No recipientInfo – fall back to invoice partner name (Odoo invoices)
-    companyName = invoice.partner_name || "Unknown";
-    console.log(`🏢 Paying company: ${companyName}`);
-  }
-
+  // Only a reference to the Odoo record is sent. `amount` and `iban` are what
+  // the user saw on screen: the server refuses if Odoo says otherwise.
   const orderPayload = {
+    payable,
     amount: amountToPay,
     iban: invoice.bank_account_number,
     memo,
-    environment,
-    accessToken,
     accountAddress,
-    companyName,
-    firstName,
-    lastName,
+    // Only used when the server has no Monerium credentials of its own.
+    accessToken: connection.serverManaged ? undefined : accessToken,
+    passphrase: signature ? undefined : recentPassphrase(),
     signature: signature || undefined,
     // When the wallet signed client-side, the server MUST submit the exact same
     // message (same timestamp) — otherwise it rebuilds a different one and the
