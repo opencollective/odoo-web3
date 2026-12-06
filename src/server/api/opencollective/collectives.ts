@@ -29,9 +29,6 @@ query GetHostedCollectives($hostSlug: String!, $limit: Int, $offset: Int) {
 `;
 
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, x-oc-api-key",
   "Content-Type": "application/json",
 };
 

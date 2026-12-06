@@ -5,38 +5,28 @@ import {
   type SafeMessageStatus,
 } from "../../../lib/safe-message.ts";
 import type { SafeChain } from "../../../lib/safe.ts";
-import { normalizeIban } from "./utils.ts";
+import { ENV } from "./utils.ts";
+import {
+  PaymentRefusedError,
+  buildOrderMessage,
+  verifyOrderMessage,
+  type Payable,
+} from "../../../lib/payment-policy.ts";
+import { recordPaymentQuietly } from "../../../lib/payment-ledger.ts";
+import {
+  auditFields,
+  authorizePayment,
+  isEthAddress,
+  refusalResponse,
+  requirePassphraseForLargePayment,
+  type PaymentActor,
+  type RequestContext,
+} from "./payable.ts";
 
-// Monerium requires the order-message timestamp in full RFC3339 format but
-// accurate to the MINUTE: the seconds field must be present yet zeroed (":00").
-// It normalizes the timestamp to minute precision before recomputing the message
-// hash it verifies, so real seconds yield a different hash than what was signed
-// (EIP-1271 "address mismatch"), while dropping the seconds field entirely is an
-// "invalid timestamp format". https://docs.monerium.com/whitelabel/#signing-an-order
+// Kept as an export for callers/tests that build the message directly.
+export { buildOrderMessage };
 
-/** Format a Date as an RFC3339 UTC timestamp with the seconds zeroed (":00"). */
-function minuteTimestamp(date: Date): string {
-  const d = new Date(date.getTime());
-  d.setSeconds(0, 0);
-  return d.toISOString().replace(/\.\d{3}Z$/, "Z");
-}
-
-/**
- * Build the exact (frozen) Monerium order message. The timestamp must stay
- * identical between signature collection and final submission, so callers build
- * it once and pass it back verbatim.
- */
-export function buildOrderMessage(amount: number | string, iban: string): string {
-  // Use the normalized IBAN (no spaces) so the signed message matches the
-  // canonical order details.
-  return `Send EUR ${amount} to ${normalizeIban(iban)} at ${minuteTimestamp(
-    new Date()
-  )}`;
-}
-
-function chainForEnvironment(environment?: string): SafeChain {
-  return environment === "production" ? "gnosis" : "chiado";
-}
+const chain = (): SafeChain => (ENV === "production" ? "gnosis" : "chiado");
 
 function errorResponse(error: unknown, status = 500): Response {
   const message =
@@ -56,46 +46,92 @@ function statusResponse(status: SafeMessageStatus): Response {
 
 /**
  * POST /api/monerium/safe-message
- * Sign a Monerium order message with the server key and, for multisig Safes,
- * propose it to the Safe Transaction Service. Returns the signature status.
+ * Sign the Monerium order message for one approved Odoo bill or expense with
+ * the server key and, for multisig Safes, propose it to the Safe Transaction
+ * Service so the other owners can co-sign.
  *
- * Body: { amount, iban, accountAddress, environment, message? }
- * If `message` is omitted a fresh one (with current timestamp) is built and
- * returned in the response so the client can reuse it for submission.
+ * Body: { payable, accountAddress, message?, amount?, iban?, passphrase? }
+ *
+ * The server key only ever signs "Send EUR <amount due> to <IBAN in Odoo> at
+ * <time>" for a bill it has just verified in Odoo. A `message` from the caller
+ * (a retry reusing the frozen timestamp) is accepted only if it is exactly that.
  */
-export async function handleSafeMessagePropose(req: Request): Promise<Response> {
+export async function handleSafeMessagePropose(
+  req: Request,
+  ctx: RequestContext = {}
+): Promise<Response> {
   if (req.method !== "POST") {
     return errorResponse(new Error("Method not allowed"), 405);
   }
+
+  let actor: PaymentActor | undefined;
+  let payable: Payable | undefined;
+  let accountAddress: string | undefined;
+
   try {
-    const body = await req.json();
-    const { amount, iban, accountAddress, environment } = body;
-    if (!accountAddress || (!body.message && (amount == null || !iban))) {
-      return errorResponse(
-        new Error(
-          "Missing required fields: accountAddress and either message or (amount, iban)"
-        ),
+    let body: Record<string, unknown>;
+    try {
+      body = await req.json();
+    } catch {
+      throw new PaymentRefusedError("invalid_body", "Invalid JSON body", 400);
+    }
+    if (!body || typeof body !== "object") {
+      throw new PaymentRefusedError("invalid_body", "Invalid JSON body", 400);
+    }
+    if (!isEthAddress(body.accountAddress)) {
+      throw new PaymentRefusedError(
+        "invalid_account",
+        "Missing or invalid accountAddress.",
         400
       );
     }
+    accountAddress = body.accountAddress;
 
-    const message: string = body.message || buildOrderMessage(amount, iban);
-    const chain = chainForEnvironment(environment);
+    ({ actor, payable } = await authorizePayment(body, ctx));
 
+    let message: string;
+    if (body.message) {
+      verifyOrderMessage(body.message, payable);
+      message = body.message as string;
+    } else {
+      message = buildOrderMessage(String(payable.amount), payable.iban);
+    }
+
+    await requirePassphraseForLargePayment(payable, body.passphrase);
+
+    let status: SafeMessageStatus;
     try {
-      const status = await proposeSafeMessage(message, accountAddress, chain);
-      return statusResponse(status);
+      status = await proposeSafeMessage(message, accountAddress, chain());
     } catch (error) {
       // Surface a locked keystore as 423 so the UI can prompt for the passphrase.
       if (
         error instanceof Error &&
         error.message.includes("Signing key not available")
       ) {
-        return errorResponse(error, 423);
+        throw new PaymentRefusedError("key_locked", error.message, 423);
       }
       throw error;
     }
+
+    await recordPaymentQuietly({
+      event: "signature_proposed",
+      ...auditFields(ctx, actor, payable),
+      accountAddress,
+      signedBy: "server-key",
+    });
+    return statusResponse(status);
   } catch (error) {
+    if (error instanceof PaymentRefusedError) {
+      await recordPaymentQuietly({
+        event: "refused",
+        ...auditFields(ctx, actor ?? { login: ctx.user || "unknown" }, payable),
+        accountAddress,
+        code: error.code,
+        error: error.message,
+      });
+      return refusalResponse(error);
+    }
+    console.error("Safe message proposal error:", error);
     return errorResponse(error);
   }
 }
@@ -103,9 +139,9 @@ export async function handleSafeMessagePropose(req: Request): Promise<Response> 
 /**
  * POST /api/monerium/safe-message/status
  * Poll the Safe Transaction Service for the current signature count of a
- * previously proposed message.
+ * previously proposed message. Read-only: this never signs anything.
  *
- * Body: { message, accountAddress, environment }
+ * Body: { message, accountAddress }
  */
 export async function handleSafeMessageStatus(req: Request): Promise<Response> {
   if (req.method !== "POST") {
@@ -113,15 +149,14 @@ export async function handleSafeMessageStatus(req: Request): Promise<Response> {
   }
   try {
     const body = await req.json();
-    const { message, accountAddress, environment } = body;
-    if (!message || !accountAddress) {
+    const { message, accountAddress } = body;
+    if (typeof message !== "string" || !message || !isEthAddress(accountAddress)) {
       return errorResponse(
         new Error("Missing required fields: message, accountAddress"),
         400
       );
     }
-    const chain = chainForEnvironment(environment);
-    const status = await getSafeMessageStatus(message, accountAddress, chain);
+    const status = await getSafeMessageStatus(message, accountAddress, chain());
     return statusResponse(status);
   } catch (error) {
     return errorResponse(error);

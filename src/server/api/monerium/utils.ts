@@ -12,6 +12,63 @@ export function normalizeIban(iban: string): string {
   return iban.toUpperCase().replace(/\s/g, "");
 }
 
+export function moneriumBaseUrl(): string {
+  return ENV === "production"
+    ? "https://api.monerium.app"
+    : "https://api.monerium.dev";
+}
+
+let cachedToken: { token: string; expiresAt: number } | null = null;
+
+/**
+ * Access token for the server's own Monerium account (client credentials).
+ * It is obtained and used on the server only and must never be sent to a browser.
+ * Returns null when MONERIUM_CLIENT_SECRET is not configured.
+ */
+export async function getServerMoneriumToken(): Promise<string | null> {
+  if (!MONERIUM_CLIENT_ID || !MONERIUM_CLIENT_SECRET) return null;
+  if (cachedToken && Date.now() < cachedToken.expiresAt) {
+    return cachedToken.token;
+  }
+
+  const response = await fetch(`${moneriumBaseUrl()}/auth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: MONERIUM_CLIENT_ID,
+      client_secret: MONERIUM_CLIENT_SECRET,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.access_token) {
+    throw new Error(
+      `Monerium authentication failed: ${data.error || response.statusText}`
+    );
+  }
+
+  const lifetimeMs = (Number(data.expires_in) || 300) * 1000;
+  cachedToken = {
+    token: data.access_token,
+    // Renew a minute early so a token never expires mid-request.
+    expiresAt: Date.now() + Math.max(lifetimeMs - 60_000, 0),
+  };
+  return cachedToken.token;
+}
+
+/**
+ * The Monerium token to act with. When the server has its own credentials they
+ * always win and anything sent by the browser is ignored; otherwise the caller
+ * must bring the token from their own Monerium login (PKCE flow).
+ */
+export async function resolveMoneriumToken(
+  callerToken: unknown
+): Promise<string | null> {
+  const serverToken = await getServerMoneriumToken();
+  if (serverToken) return serverToken;
+  return typeof callerToken === "string" && callerToken ? callerToken : null;
+}
+
 const ERC20_BALANCE_ABI = [
   {
     constant: true,

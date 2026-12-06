@@ -1,5 +1,13 @@
 import { corsHeaders } from "./shared.ts";
-import { unlock, lock, isUnlocked, needsUnlock, getPrivateKey } from "../../lib/keystore.ts";
+import {
+  unlock,
+  lock,
+  isUnlocked,
+  needsUnlock,
+  getPrivateKey,
+  getAutoLockAt,
+  TooManyAttemptsError,
+} from "../../lib/keystore.ts";
 import { privateKeyToAccount } from "viem/accounts";
 
 /** GET /api/unlock — returns the current lock status. */
@@ -8,9 +16,23 @@ export async function handleUnlockStatusRequest(): Promise<Response> {
     JSON.stringify({
       locked: !isUnlocked(),
       needsUnlock: needsUnlock(),
+      autoLockAt: getAutoLockAt(),
     }),
     { status: 200, headers: corsHeaders }
   );
+}
+
+function attemptError(error: unknown): Response {
+  if (error instanceof TooManyAttemptsError) {
+    return new Response(JSON.stringify({ error: error.message }), {
+      status: 429,
+      headers: {
+        ...corsHeaders,
+        "Retry-After": String(error.retryAfterSeconds),
+      },
+    });
+  }
+  throw error;
 }
 
 /** POST /api/unlock — decrypt the private key with the submitted passphrase. */
@@ -46,7 +68,12 @@ export async function handleUnlockRequest(req: Request): Promise<Response> {
     );
   }
 
-  const success = await unlock(body.passphrase);
+  let success: boolean;
+  try {
+    success = await unlock(body.passphrase);
+  } catch (error) {
+    return attemptError(error);
+  }
 
   if (!success) {
     return new Response(
@@ -115,8 +142,18 @@ export async function handleVerifyPassphraseRequest(req: Request): Promise<Respo
     );
   }
 
-  // Temporarily unlock to verify
-  const success = await unlock(body.passphrase);
+  let success: boolean;
+  try {
+    success = await unlock(body.passphrase);
+  } catch (error) {
+    if (error instanceof TooManyAttemptsError) {
+      return new Response(JSON.stringify({ ok: false, error: error.message }), {
+        status: 200,
+        headers: corsHeaders,
+      });
+    }
+    throw error;
+  }
   if (!success) {
     return new Response(
       JSON.stringify({ ok: false, error: "Wrong passphrase" }),

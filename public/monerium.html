@@ -412,37 +412,22 @@
 
             // Try client credentials flow first if available
             if (config?.hasClientSecret) {
-              const response = await fetch("/api/monerium/authenticate", {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                },
-              });
-
-              const data = await response.json();
-
+              // The Monerium token stays on the server; just check it can connect.
+              const response = await fetch("/api/monerium/addresses");
               if (!response.ok) {
+                const data = await response.json().catch(() => ({}));
                 throw new Error(
-                  data.error || "Failed to authenticate with client credentials"
+                  data.error || "The server could not connect to Monerium"
                 );
               }
-
-              const token = data.access_token;
-              if (!token) {
-                throw new Error("No access token received");
-              }
+              const token = "server-managed";
 
               const stored = localStorage.getItem(
                 getStorageKey("monerium_connection")
               );
               const connection = stored ? JSON.parse(stored) : {};
               const environment = connection.environment || "sandbox";
-
-              // Calculate expiration timestamp
-              const expiresIn = data.expires_in; // seconds until expiration
-              const expiresAt = expiresIn
-                ? Date.now() + (expiresIn * 1000)
-                : null;
+              const expiresAt = null;
 
               const newConnection = {
                 accessToken: token,

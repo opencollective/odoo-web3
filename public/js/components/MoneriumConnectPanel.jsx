@@ -1,6 +1,6 @@
 import { generatePKCE } from "../utils/crypto.js";
 import { getStorageKey } from "../config.js";
-import { getSelectedMoneriumAccount, setSelectedMoneriumAccount } from "../utils/storage.js";
+import { getSelectedMoneriumAccount, setSelectedMoneriumAccount, connectServerManagedMonerium } from "../utils/storage.js";
 import { formatAddress } from "../utils/format.js";
 import { LoaderIcon } from "./icons.jsx";
 
@@ -184,43 +184,7 @@ export function MoneriumConnectPanel({ connection, onConnectionChange, embedded 
           setError(null);
 
           if (config?.hasClientSecret) {
-            const response = await fetch("/api/monerium/authenticate", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-              },
-            });
-
-            const data = await response.json();
-
-            if (!response.ok) {
-              throw new Error(
-                data.error || "Failed to authenticate with client credentials"
-              );
-            }
-
-            const token = data.access_token;
-            if (!token) {
-              throw new Error("No access token received");
-            }
-
-            const expiresIn = data.expires_in;
-            const expiresAt = expiresIn
-              ? Date.now() + (expiresIn * 1000)
-              : null;
-
-            const savedAccount = getSelectedMoneriumAccount();
-            const newConnection = {
-              accessToken: token,
-              environment,
-              accountAddress: savedAccount,
-              expiresAt,
-            };
-
-            localStorage.setItem(
-              getStorageKey("monerium_connection"),
-              JSON.stringify(newConnection)
-            );
+            const newConnection = await connectServerManagedMonerium(environment);
             emitConnectionChange(newConnection);
             setLoading(false);
             return;
@@ -279,43 +243,7 @@ export function MoneriumConnectPanel({ connection, onConnectionChange, embedded 
       setError(null);
 
       if (config?.hasClientSecret) {
-        const response = await fetch("/api/monerium/authenticate", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-        });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-          throw new Error(
-            data.error || "Failed to authenticate with client credentials"
-          );
-        }
-
-        const token = data.access_token;
-        if (!token) {
-          throw new Error("No access token received");
-        }
-
-        const expiresIn = data.expires_in;
-        const expiresAt = expiresIn
-          ? Date.now() + (expiresIn * 1000)
-          : null;
-
-        const savedAccount = getSelectedMoneriumAccount();
-        const newConnection = {
-          accessToken: token,
-          environment,
-          accountAddress: savedAccount,
-          expiresAt,
-        };
-
-        localStorage.setItem(
-          getStorageKey("monerium_connection"),
-          JSON.stringify(newConnection)
-        );
+        const newConnection = await connectServerManagedMonerium(environment);
         emitConnectionChange(newConnection);
         setLoading(false);
         return;

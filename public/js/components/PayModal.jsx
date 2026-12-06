@@ -219,6 +219,7 @@ export function PayModal({
 
     addToBatch({
       invoiceId: invoice.id,
+      payable: invoice.payable,
       label: name,
       amount,
       iban,

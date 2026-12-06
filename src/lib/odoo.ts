@@ -168,6 +168,33 @@ export interface Expense {
   ocUrl?: string;
 }
 
+/** Raw Odoo facts about a vendor bill, used to authorize a payment. */
+export interface BillPaymentFacts {
+  id: number;
+  name: string;
+  ref?: string;
+  state: string;
+  payment_state: string;
+  move_type: string;
+  partner_name?: string;
+  amount_residual: number;
+  currency?: string;
+  iban?: string;
+  account_holder?: string;
+}
+
+/** Raw Odoo facts about an employee expense, used to authorize a payment. */
+export interface ExpensePaymentFacts {
+  id: number;
+  name: string;
+  state: string;
+  payment_mode?: string;
+  employee_name?: string;
+  total_amount: number;
+  currency?: string;
+  iban?: string;
+}
+
 export type InvoiceDirection = "all" | "incoming" | "outgoing";
 
 export interface JournalEntry {
@@ -1549,6 +1576,178 @@ export class OdooClient {
       console.error("Failed to fetch invoices:", error);
       throw error;
     }
+  }
+
+  /** The authenticated Odoo user id (null before authenticate()). */
+  getUid(): number | null {
+    return this.uid;
+  }
+
+  private async executeKw(
+    model: string,
+    method: string,
+    args: unknown[],
+    kwargs: Record<string, unknown> = {}
+  ): Promise<unknown> {
+    if (!this.uid) {
+      throw new Error("Not authenticated. Call authenticate() first.");
+    }
+    return this.callRPC("object", "execute_kw", [
+      this.config.database,
+      this.uid,
+      this.config.password,
+      model,
+      method,
+      args,
+      kwargs,
+    ]);
+  }
+
+  /**
+   * Read the facts needed to decide whether a vendor bill may be paid, straight
+   * from Odoo. Returns null when the bill does not exist. No policy is applied
+   * here — see src/lib/payment-policy.ts.
+   */
+  async getBillPaymentFacts(billId: number): Promise<BillPaymentFacts | null> {
+    const rows = (await this.executeKw(
+      "account.move",
+      "search_read",
+      [[["id", "=", billId]]],
+      {
+        fields: [
+          "id",
+          "name",
+          "ref",
+          "state",
+          "payment_state",
+          "move_type",
+          "partner_id",
+          "amount_residual",
+          "currency_id",
+          "partner_bank_id",
+        ],
+        limit: 1,
+      }
+    )) as Record<string, unknown>[];
+    if (rows.length === 0) return null;
+    const row = rows[0];
+
+    const partner = row.partner_id as [number, string] | false;
+    const currency = row.currency_id as [number, string] | false;
+    const bank = row.partner_bank_id as [number, string] | false;
+
+    let iban: string | undefined;
+    let accountHolder: string | undefined;
+    if (bank && Array.isArray(bank)) {
+      const banks = (await this.executeKw(
+        "res.partner.bank",
+        "read",
+        [[bank[0]]],
+        { fields: ["acc_number", "acc_holder_name"] }
+      )) as Record<string, unknown>[];
+      if (banks.length > 0) {
+        iban = (banks[0].acc_number as string) || undefined;
+        accountHolder = (banks[0].acc_holder_name as string) || undefined;
+      }
+    }
+
+    return {
+      id: row.id as number,
+      name: (row.name as string) || "",
+      ref: (row.ref as string) || undefined,
+      state: (row.state as string) || "",
+      payment_state: (row.payment_state as string) || "",
+      move_type: (row.move_type as string) || "",
+      partner_name: partner && Array.isArray(partner) ? partner[1] : undefined,
+      amount_residual: (row.amount_residual as number) || 0,
+      currency: currency && Array.isArray(currency) ? currency[1] : undefined,
+      iban,
+      account_holder: accountHolder,
+    };
+  }
+
+  /**
+   * Read the facts needed to decide whether an employee expense (hr.expense)
+   * may be reimbursed, straight from Odoo. Returns null when it does not exist.
+   */
+  async getExpensePaymentFacts(
+    expenseId: number
+  ): Promise<ExpensePaymentFacts | null> {
+    const baseFields = [
+      "id",
+      "name",
+      "employee_id",
+      "total_amount",
+      "currency_id",
+      "state",
+      "payment_mode",
+    ];
+    const search = (fields: string[]) =>
+      this.executeKw("hr.expense", "search_read", [[["id", "=", expenseId]]], {
+        fields,
+        limit: 1,
+      }) as Promise<Record<string, unknown>[]>;
+
+    // total_amount is expressed in the company currency; the field naming it
+    // is not available on every Odoo version.
+    let rows: Record<string, unknown>[];
+    try {
+      rows = await search([...baseFields, "company_currency_id"]);
+    } catch {
+      rows = await search(baseFields);
+    }
+    if (rows.length === 0) return null;
+    const row = rows[0];
+
+    const employee = row.employee_id as [number, string] | false;
+    const currency = (row.company_currency_id || row.currency_id) as
+      | [number, string]
+      | false;
+
+    let iban: string | undefined;
+    if (employee && Array.isArray(employee)) {
+      // Field holding the employee's bank account varies across Odoo versions.
+      for (const field of [
+        "primary_bank_account_id",
+        "private_bank_account_id",
+        "bank_account_id",
+      ]) {
+        let employees: Record<string, unknown>[];
+        try {
+          employees = (await this.executeKw(
+            "hr.employee",
+            "read",
+            [[employee[0]]],
+            { fields: [field] }
+          )) as Record<string, unknown>[];
+        } catch {
+          continue;
+        }
+        const bank = employees[0]?.[field] as [number, string] | false;
+        if (bank && Array.isArray(bank)) {
+          const banks = (await this.executeKw(
+            "res.partner.bank",
+            "read",
+            [[bank[0]]],
+            { fields: ["acc_number"] }
+          )) as Record<string, unknown>[];
+          iban = (banks[0]?.acc_number as string) || undefined;
+        }
+        break;
+      }
+    }
+
+    return {
+      id: row.id as number,
+      name: (row.name as string) || "",
+      state: (row.state as string) || "",
+      payment_mode: (row.payment_mode as string) || undefined,
+      employee_name:
+        employee && Array.isArray(employee) ? employee[1] : undefined,
+      total_amount: (row.total_amount as number) || 0,
+      currency: currency && Array.isArray(currency) ? currency[1] : undefined,
+      iban,
+    };
   }
 
   async getInvoiceDetails(invoiceId: number): Promise<InvoiceDetails> {

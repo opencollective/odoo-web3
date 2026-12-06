@@ -10,9 +10,6 @@ mutation ProcessExpense($expenseId: String!, $action: ExpenseProcessAction!, $to
 `;
 
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, x-oc-api-key",
   "Content-Type": "application/json",
 };
 

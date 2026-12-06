@@ -1,5 +1,5 @@
 import { corsHeaders } from "../shared.ts";
-import { MONERIUM_CLIENT_ID, MONERIUM_CLIENT_SECRET, ENV } from "./utils.ts";
+import { ENV, resolveMoneriumToken } from "./utils.ts";
 
 export async function handleMoneriumOrdersRequest(
   req: Request
@@ -12,66 +12,28 @@ export async function handleMoneriumOrdersRequest(
   }
 
   try {
-    let accessToken: string | null = null;
-    let environment: string = ENV;
+    let callerToken: unknown = null;
+    const environment: string = ENV;
     let profileId: string | null = null;
     let address: string | null = null;
 
-    if (req.method === "GET" && MONERIUM_CLIENT_SECRET) {
-      const baseUrl =
-        ENV === "production"
-          ? "https://api.monerium.app"
-          : "https://api.monerium.dev";
-
-      // Get access token using client credentials
-      const tokenResponse = await fetch(`${baseUrl}/auth/token`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: new URLSearchParams({
-          grant_type: "client_credentials",
-          client_id: MONERIUM_CLIENT_ID,
-          client_secret: MONERIUM_CLIENT_SECRET,
-        }),
-      });
-
-      if (!tokenResponse.ok) {
-        const errorData = await tokenResponse.json();
-        throw new Error(
-          errorData.error || "Failed to authenticate with client credentials"
-        );
-      }
-
-      const tokenData = await tokenResponse.json();
-      accessToken = tokenData.access_token;
-    } else if (req.method === "POST") {
+    if (req.method === "POST") {
       const body = await req.json();
-      accessToken = body.accessToken;
-      environment = body.environment || ENV;
+      callerToken = body.accessToken;
       profileId = body.profileId || null;
       address = body.address || null;
+    }
 
-      if (!accessToken || typeof accessToken !== "string") {
-        return new Response(
-          JSON.stringify({ error: "Missing accessToken in request body" }),
-          { status: 400, headers: corsHeaders }
-        );
-      }
-    } else {
+    // The server's own Monerium credentials always win; a token from the
+    // browser is only used when the server has none (PKCE login).
+    const accessToken = await resolveMoneriumToken(callerToken);
+    if (!accessToken) {
       return new Response(
         JSON.stringify({
           error:
-            "Either provide accessToken via POST, or configure MONERIUM_CLIENT_SECRET for GET requests",
+            "Monerium is not connected: configure MONERIUM_CLIENT_SECRET or provide accessToken",
         }),
         { status: 400, headers: corsHeaders }
-      );
-    }
-
-    if (!accessToken) {
-      return new Response(
-        JSON.stringify({ error: "Failed to obtain access token" }),
-        { status: 500, headers: corsHeaders }
       );
     }
 

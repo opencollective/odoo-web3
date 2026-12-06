@@ -72,9 +72,6 @@ query GetExpenses($slug: String!, $limit: Int, $offset: Int, $status: [ExpenseSt
 `;
 
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, x-oc-api-key",
   "Content-Type": "application/json",
 };
 
